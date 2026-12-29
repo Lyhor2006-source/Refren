@@ -1,4 +1,5 @@
 import AVFoundation
+import FFmpeg_Kit
 import Foundation
 import Photos
 
@@ -56,7 +57,6 @@ final class HLSDownloaderAndMerger {
         }
         let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
 
-        // If master playlist, pick highest bandwidth variant
         if lines.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF:") }) {
             var bestBW = -1
             var bestURL: URL?
@@ -91,7 +91,6 @@ final class HLSDownloaderAndMerger {
         let streamURL = try await ReelfrenAPI.shared.resolveEpisodeStream(episodeURL: episode.url, preferredQuality: quality)
         let urlStr = streamURL.absoluteString.lowercased()
 
-        // Direct MP4 stream
         if urlStr.contains(".mp4") && !urlStr.contains(".m3u8") {
             let outURL = destFolder.appendingPathComponent(String(format: "ep_%04d.mp4", episode.index))
             let data = try await fetchBytes(url: streamURL)
@@ -99,7 +98,6 @@ final class HLSDownloaderAndMerger {
             return outURL
         }
 
-        // HLS playlist -> download all .ts segments in order
         let segments = try await resolveHLSPlaylistSegments(m3u8URL: streamURL)
         guard !segments.isEmpty else {
             throw NSError(domain: "Refren", code: 11, userInfo: [NSLocalizedDescriptionKey: "Empty HLS playlist for \(episode.title)"])
@@ -120,7 +118,41 @@ final class HLSDownloaderAndMerger {
         return outURL
     }
 
-    /// Downloads all selected episodes and merges them losslessly into one file (or saves individual files if mergeInOne == false).
+    private func runFFmpeg(_ args: [String]) async -> (ok: Bool, logs: String) {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let session = FFmpegKit.execute(withArguments: args)
+                let rc = session?.getReturnCode()
+                let ok = ReturnCode.isSuccess(rc)
+                let logs = session?.getOutput() ?? ""
+                cont.resume(returning: (ok, logs))
+            }
+        }
+    }
+
+    private func remuxSingleTSToMP4(source: URL, destination: URL) async -> Bool {
+        try? FileManager.default.removeItem(at: destination)
+        let r1 = await runFFmpeg([
+            "-y", "-i", source.path,
+            "-c", "copy",
+            "-bsf:a", "aac_adtstoasc",
+            "-movflags", "+faststart",
+            destination.path
+        ])
+        if r1.ok && FileManager.default.fileExists(atPath: destination.path) {
+            return true
+        }
+        try? FileManager.default.removeItem(at: destination)
+        let r2 = await runFFmpeg([
+            "-y", "-i", source.path,
+            "-c", "copy",
+            "-movflags", "+faststart",
+            destination.path
+        ])
+        return r2.ok && FileManager.default.fileExists(atPath: destination.path)
+    }
+
+    /// Downloads all selected episodes and merges them losslessly into a valid iOS Photos-compatible MP4.
     func download(
         seriesTitle: String,
         episodes: [ReelfrenEpisode],
@@ -155,7 +187,7 @@ final class HLSDownloaderAndMerger {
             partFiles.append(fileURL)
 
             let doneCount = idx + 1
-            let pct = mergeInOne ? min(92.0, (Double(doneCount) / Double(total)) * 92.0) : (Double(doneCount) / Double(total)) * 100.0
+            let pct = mergeInOne ? min(90.0, (Double(doneCount) / Double(total)) * 90.0) : (Double(doneCount) / Double(total)) * 90.0
             onProgress(MergeProgress(
                 state: .downloading,
                 completedEps: doneCount,
@@ -166,54 +198,59 @@ final class HLSDownloaderAndMerger {
         }
 
         if !mergeInOne {
+            onProgress(MergeProgress(state: .merging, completedEps: total, totalEps: total, percent: 94, message: "Remuxing \(total) episodes to MP4 (lossless)..."))
             var lastSaved = seriesDir
             for (idx, part) in partFiles.enumerated() {
                 let ep = sorted[idx]
-                let dest = seriesDir.appendingPathComponent("\(ep.title).\(part.pathExtension)")
-                try? FileManager.default.removeItem(at: dest)
-                try FileManager.default.moveItem(at: part, to: dest)
-                lastSaved = dest
+                let destMP4 = seriesDir.appendingPathComponent("\(ep.title).mp4")
+                if part.pathExtension.lowercased() == "mp4" {
+                    try? FileManager.default.removeItem(at: destMP4)
+                    try FileManager.default.moveItem(at: part, to: destMP4)
+                } else {
+                    _ = await remuxSingleTSToMP4(source: part, destination: destMP4)
+                }
+                lastSaved = destMP4
             }
-            onProgress(MergeProgress(state: .completed, completedEps: total, totalEps: total, percent: 100, message: "Saved \(total) episodes to Files/Refren/\(safeTitle)", outputURL: lastSaved))
+            onProgress(MergeProgress(state: .completed, completedEps: total, totalEps: total, percent: 100, message: "Saved \(total) MP4 episodes to Files/Refren/\(safeTitle)", outputURL: lastSaved))
             return lastSaved
         }
 
-        onProgress(MergeProgress(state: .merging, completedEps: total, totalEps: total, percent: 95, message: "Merging \(total) episodes losslessly (no quality loss)..."))
+        onProgress(MergeProgress(state: .merging, completedEps: total, totalEps: total, percent: 94, message: "Merging \(total) episodes into MP4 losslessly (FFmpeg)..."))
 
         let firstTag = String(format: "EP%02d", sorted.first!.index)
         let lastTag = String(format: "EP%02d", sorted.last!.index)
-        let allMP4 = partFiles.allSatisfy { $0.pathExtension.lowercased() == "mp4" }
+        let finalMP4 = seriesDir.appendingPathComponent("\(safeTitle) - Full (\(firstTag)-\(lastTag)).mp4")
+        try? FileManager.default.removeItem(at: finalMP4)
 
-        let finalURL: URL
-        if allMP4 {
-            finalURL = seriesDir.appendingPathComponent("\(safeTitle) - Full (\(firstTag)-\(lastTag)).mp4")
-            try? FileManager.default.removeItem(at: finalURL)
-            try await mergeMP4Lossless(parts: partFiles, outputURL: finalURL)
-        } else {
-            // Lossless MPEG-TS concatenation -> remux to MP4 via AVAssetExportPresetPassthrough if supported, else keep lossless .ts
-            let combinedTS = tmpDir.appendingPathComponent("combined.ts")
-            FileManager.default.createFile(atPath: combinedTS.path, contents: nil)
-            let outHandle = try FileHandle(forWritingTo: combinedTS)
-            for part in partFiles {
-                if await cancellation.isCancelled() { throw CancellationError() }
-                let inHandle = try FileHandle(forReadingFrom: part)
-                while let chunk = try inHandle.read(upToCount: 4 * 1024 * 1024), !chunk.isEmpty {
-                    try outHandle.write(contentsOf: chunk)
-                }
-                try? inHandle.close()
-            }
-            try? outHandle.close()
+        let listURL = tmpDir.appendingPathComponent("concat.txt")
+        let listContent = partFiles
+            .map { "file '\($0.path.replacingOccurrences(of: "'", with: "'\\''"))'" }
+            .joined(separator: "\n")
+        try listContent.write(to: listURL, atomically: true, encoding: .utf8)
 
-            let mp4Target = seriesDir.appendingPathComponent("\(safeTitle) - Full (\(firstTag)-\(lastTag)).mp4")
-            try? FileManager.default.removeItem(at: mp4Target)
-            if await remuxToMP4Passthrough(source: combinedTS, destination: mp4Target) {
-                finalURL = mp4Target
-            } else {
-                let tsTarget = seriesDir.appendingPathComponent("\(safeTitle) - Full (\(firstTag)-\(lastTag)).ts")
-                try? FileManager.default.removeItem(at: tsTarget)
-                try FileManager.default.moveItem(at: combinedTS, to: tsTarget)
-                finalURL = tsTarget
-            }
+        let hasTS = partFiles.contains { $0.pathExtension.lowercased() == "ts" }
+        var args = ["-y", "-f", "concat", "-safe", "0", "-i", listURL.path, "-c", "copy"]
+        if hasTS {
+            args.append(contentsOf: ["-bsf:a", "aac_adtstoasc"])
+        }
+        args.append(contentsOf: ["-movflags", "+faststart", finalMP4.path])
+
+        var res = await runFFmpeg(args)
+        if !res.ok || !FileManager.default.fileExists(atPath: finalMP4.path) {
+            // Retry without aac_adtstoasc in case audio stream is already ASC
+            try? FileManager.default.removeItem(at: finalMP4)
+            res = await runFFmpeg([
+                "-y", "-f", "concat", "-safe", "0",
+                "-i", listURL.path,
+                "-c", "copy",
+                "-movflags", "+faststart",
+                finalMP4.path
+            ])
+        }
+
+        guard res.ok, FileManager.default.fileExists(atPath: finalMP4.path) else {
+            let tail = String(res.logs.suffix(220))
+            throw NSError(domain: "Refren", code: 25, userInfo: [NSLocalizedDescriptionKey: "FFmpeg merge failed: \(tail)"])
         }
 
         onProgress(MergeProgress(
@@ -221,55 +258,10 @@ final class HLSDownloaderAndMerger {
             completedEps: total,
             totalEps: total,
             percent: 100,
-            message: "Done! Merged \(total) episodes (Lossless · Original Quality)",
-            outputURL: finalURL
+            message: "Done! Merged \(total) episodes into MP4 (Lossless · Original Quality)",
+            outputURL: finalMP4
         ))
-        return finalURL
-    }
-
-    private func mergeMP4Lossless(parts: [URL], outputURL: URL) async throws {
-        let comp = AVMutableComposition()
-        guard let compVideo = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
-            throw NSError(domain: "Refren", code: 20, userInfo: [NSLocalizedDescriptionKey: "Could not create video composition track."])
-        }
-        let compAudio = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-        var cursor = CMTime.zero
-
-        for part in parts {
-            let asset = AVURLAsset(url: part)
-            let duration = try await asset.load(.duration)
-            let range = CMTimeRange(start: .zero, duration: duration)
-            if let vTrack = try await asset.loadTracks(withMediaType: .video).first {
-                try compVideo.insertTimeRange(range, of: vTrack, at: cursor)
-            }
-            if let aTrack = try await asset.loadTracks(withMediaType: .audio).first {
-                try? compAudio?.insertTimeRange(range, of: aTrack, at: cursor)
-            }
-            cursor = CMTimeAdd(cursor, duration)
-        }
-
-        guard let exporter = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else {
-            throw NSError(domain: "Refren", code: 21, userInfo: [NSLocalizedDescriptionKey: "AVAssetExportPresetPassthrough unavailable."])
-        }
-        exporter.outputURL = outputURL
-        exporter.outputFileType = .mp4
-        exporter.shouldOptimizeForNetworkUse = true
-        await exporter.export()
-        if exporter.status != .completed {
-            throw exporter.error ?? NSError(domain: "Refren", code: 22, userInfo: [NSLocalizedDescriptionKey: "Lossless MP4 export failed."])
-        }
-    }
-
-    private func remuxToMP4Passthrough(source: URL, destination: URL) async -> Bool {
-        let asset = AVURLAsset(url: source)
-        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
-            return false
-        }
-        exporter.outputURL = destination
-        exporter.outputFileType = .mp4
-        exporter.shouldOptimizeForNetworkUse = true
-        await exporter.export()
-        return exporter.status == .completed
+        return finalMP4
     }
 
     static func saveToPhotos(fileURL: URL) async throws {
