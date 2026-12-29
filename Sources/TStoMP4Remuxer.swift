@@ -129,50 +129,93 @@ final class TStoMP4Remuxer {
         }
         writer.startSession(atSourceTime: .zero)
 
-        // Write video frames (passthrough)
-        try await writeFrames(input: videoInput) {
-            var lastDTS: Int64 = -1
-            for vf in allVideo {
-                let safeDTS = vf.dts <= lastDTS ? (lastDTS + 1) : vf.dts
-                lastDTS = safeDTS
-                let safePTS = max(vf.pts, safeDTS)
-                if let sample = makeVideoSampleBuffer(
-                    data: vf.avccData,
-                    formatDesc: videoFormatDesc,
-                    pts: CMTime(value: safePTS, timescale: 90000),
-                    dts: CMTime(value: safeDTS, timescale: 90000),
-                    isKeyframe: vf.isKeyframe
-                ) {
-                    while !videoInput.isReadyForMoreMediaData {
-                        Thread.sleep(forTimeInterval: 0.002)
+        // Feed video and audio concurrently via requestMediaDataWhenReady so AVAssetWriter can interleave without deadlocking
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let group = DispatchGroup()
+
+            group.enter()
+            let videoQueue = DispatchQueue(label: "com.refren.remux.video")
+            var vIdx = 0
+            var lastVideoDTS: Int64 = -1
+            var videoFinished = false
+            videoInput.requestMediaDataWhenReady(on: videoQueue) {
+                while videoInput.isReadyForMoreMediaData {
+                    if writer.status != .writing || vIdx >= allVideo.count {
+                        if !videoFinished {
+                            videoFinished = true
+                            videoInput.markAsFinished()
+                            group.leave()
+                        }
+                        return
                     }
-                    videoInput.append(sample)
+                    let vf = allVideo[vIdx]
+                    vIdx += 1
+                    let safeDTS = vf.dts <= lastVideoDTS ? (lastVideoDTS + 1) : vf.dts
+                    lastVideoDTS = safeDTS
+                    let safePTS = max(vf.pts, safeDTS)
+                    if let sample = makeVideoSampleBuffer(
+                        data: vf.avccData,
+                        formatDesc: videoFormatDesc,
+                        pts: CMTime(value: safePTS, timescale: 90000),
+                        dts: CMTime(value: safeDTS, timescale: 90000),
+                        isKeyframe: vf.isKeyframe
+                    ) {
+                        if !videoInput.append(sample) {
+                            if !videoFinished {
+                                videoFinished = true
+                                videoInput.markAsFinished()
+                                group.leave()
+                            }
+                            return
+                        }
+                    }
                 }
             }
-            videoInput.markAsFinished()
-        }
 
-        // Write audio frames (passthrough)
-        if let aIn = audioInput, let aDesc = audioFormatDesc, !allAudio.isEmpty {
-            try await writeFrames(input: aIn) {
-                var lastPTS: Int64 = -1
-                let frameDurTicks = Int64((1024.0 / firstSampleRate) * 90000.0)
-                for af in allAudio {
-                    let safePTS = af.pts <= lastPTS ? (lastPTS + max(1, frameDurTicks)) : af.pts
-                    lastPTS = safePTS
-                    if let sample = makeAudioSampleBuffer(
-                        data: af.rawAAC,
-                        formatDesc: aDesc,
-                        pts: CMTime(value: safePTS, timescale: 90000),
-                        duration: CMTime(value: 1024, timescale: CMTimeScale(firstSampleRate))
-                    ) {
-                        while !aIn.isReadyForMoreMediaData {
-                            Thread.sleep(forTimeInterval: 0.002)
+            if let aIn = audioInput, let aDesc = audioFormatDesc, !allAudio.isEmpty {
+                group.enter()
+                let audioQueue = DispatchQueue(label: "com.refren.remux.audio")
+                var aIdx = 0
+                var lastAudioPTS: Int64 = -1
+                let frameDurTicks = max(1, Int64((1024.0 / firstSampleRate) * 90000.0))
+                var audioFinished = false
+                aIn.requestMediaDataWhenReady(on: audioQueue) {
+                    while aIn.isReadyForMoreMediaData {
+                        if writer.status != .writing || aIdx >= allAudio.count {
+                            if !audioFinished {
+                                audioFinished = true
+                                aIn.markAsFinished()
+                                group.leave()
+                            }
+                            return
                         }
-                        aIn.append(sample)
+                        let af = allAudio[aIdx]
+                        aIdx += 1
+                        let safePTS = af.pts <= lastAudioPTS ? (lastAudioPTS + frameDurTicks) : af.pts
+                        lastAudioPTS = safePTS
+                        if let sample = makeAudioSampleBuffer(
+                            data: af.rawAAC,
+                            formatDesc: aDesc,
+                            pts: CMTime(value: safePTS, timescale: 90000),
+                            duration: CMTime(value: 1024, timescale: CMTimeScale(firstSampleRate))
+                        ) {
+                            if !aIn.append(sample) {
+                                if !audioFinished {
+                                    audioFinished = true
+                                    aIn.markAsFinished()
+                                    group.leave()
+                                }
+                                return
+                            }
+                        }
                     }
                 }
+            } else if let aIn = audioInput {
                 aIn.markAsFinished()
+            }
+
+            group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                cont.resume()
             }
         }
 
@@ -182,15 +225,6 @@ final class TStoMP4Remuxer {
 
         if writer.status != .completed {
             throw RemuxError.writerFailed(writer.error?.localizedDescription ?? "finishWriting status \(writer.status.rawValue)")
-        }
-    }
-
-    private static func writeFrames(input: AVAssetWriterInput, work: @escaping () -> Void) async throws {
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                work()
-                cont.resume()
-            }
         }
     }
 
