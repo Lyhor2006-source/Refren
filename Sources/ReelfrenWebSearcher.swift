@@ -8,7 +8,8 @@ final class ReelfrenWebSearcher: NSObject, ObservableObject, WKNavigationDelegat
     @Published var isReady = false
 
     let webView: WKWebView
-    private var readyContinuation: CheckedContinuation<Void, Error>?
+    private var readyContinuations: [CheckedContinuation<Void, Error>] = []
+    private var isLoadingSession = false
     private var pollTimer: Timer?
 
     override init() {
@@ -28,15 +29,19 @@ final class ReelfrenWebSearcher: NSObject, ObservableObject, WKNavigationDelegat
             }
         }
 
-        let targetURL = URL(string: "https://reelfren.net/search?lang=\(lang)")!
-        if let oldCont = self.readyContinuation {
-            self.readyContinuation = nil
-            oldCont.resume(throwing: CancellationError())
+        if !forceReload && isLoadingSession {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                self.readyContinuations.append(cont)
+            }
+            return
         }
+
+        isLoadingSession = true
+        let targetURL = URL(string: "https://reelfren.net/search?lang=\(lang)")!
         webView.load(URLRequest(url: targetURL))
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            self.readyContinuation = cont
+            self.readyContinuations.append(cont)
             self.pollTimer?.invalidate()
             self.pollTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
                 Task { @MainActor in
@@ -46,9 +51,26 @@ final class ReelfrenWebSearcher: NSObject, ObservableObject, WKNavigationDelegat
         }
     }
 
+    private func resumeAll(returning: Void) {
+        isLoadingSession = false
+        pollTimer?.invalidate()
+        let list = readyContinuations
+        readyContinuations.removeAll()
+        for c in list { c.resume(returning: ()) }
+    }
+
+    private func resumeAll(throwing error: Error) {
+        isLoadingSession = false
+        pollTimer?.invalidate()
+        let list = readyContinuations
+        readyContinuations.removeAll()
+        for c in list { c.resume(throwing: error) }
+    }
+
     private func checkPageReady() async {
-        guard readyContinuation != nil else {
+        guard !readyContinuations.isEmpty else {
             pollTimer?.invalidate()
+            isLoadingSession = false
             return
         }
         let title = ((try? await webView.evaluateJavaScript("document.title") as? String) ?? "").lowercased()
@@ -64,20 +86,14 @@ final class ReelfrenWebSearcher: NSObject, ObservableObject, WKNavigationDelegat
             if len > 80 {
                 isReady = true
                 needsVerification = false
-                pollTimer?.invalidate()
-                let cont = readyContinuation
-                readyContinuation = nil
-                cont?.resume(returning: ())
+                resumeAll(returning: ())
             }
         }
     }
 
     func cancelVerification() {
         needsVerification = false
-        pollTimer?.invalidate()
-        let cont = readyContinuation
-        readyContinuation = nil
-        cont?.resume(throwing: NSError(domain: "Refren", code: 1, userInfo: [NSLocalizedDescriptionKey: "Verification cancelled."]))
+        resumeAll(throwing: NSError(domain: "Refren", code: 1, userInfo: [NSLocalizedDescriptionKey: "Verification cancelled."]))
     }
 
     func search(query: String, provider: String, lang: String, offset: Int = 0) async throws -> (items: [ReelfrenSearchItem], hasMore: Bool) {

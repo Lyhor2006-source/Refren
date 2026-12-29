@@ -409,6 +409,7 @@ struct ContentView: View {
     }
 
     private func runSearch(offset: Int, append: Bool) async {
+        guard !isSearching else { return }
         isSearching = true
         errorMessage = nil
         do {
@@ -416,6 +417,8 @@ struct ContentView: View {
             if append { searchResults.append(contentsOf: res.items) } else { searchResults = res.items }
             searchOffset = offset
             searchHasMore = res.hasMore
+        } catch is CancellationError {
+            // Ignore duplicate/cancelled search attempts
         } catch {
             errorMessage = error.localizedDescription
         }
