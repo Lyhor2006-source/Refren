@@ -11,19 +11,12 @@ settings:
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: false
-packages:
-  FFmpegKitSPM:
-    url: https://github.com/tylerjonesio/ffmpeg-kit-spm.git
-    branch: main
 targets:
   Refren:
     type: application
     platform: iOS
     sources:
       - path: Sources
-    dependencies:
-      - package: FFmpegKitSPM
-        product: FFmpeg-Kit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.refren.downloader
