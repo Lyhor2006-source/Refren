@@ -88,7 +88,21 @@ struct ContentView: View {
                 .tag(1)
         }
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $searcher.needsVerification) {
+        .background(
+            Group {
+                if !searcher.needsVerification {
+                    VerificationWebSheet(webView: searcher.webView)
+                        .frame(width: 1, height: 1)
+                        .opacity(0.01)
+                        .allowsHitTesting(false)
+                }
+            }
+        )
+        .sheet(isPresented: $searcher.needsVerification, onDismiss: {
+            if !searcher.isReady {
+                searcher.cancelVerification()
+            }
+        }) {
             NavigationStack {
                 VerificationWebSheet(webView: searcher.webView)
                     .navigationTitle("Complete Verification")

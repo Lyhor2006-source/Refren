@@ -29,10 +29,13 @@ final class ReelfrenWebSearcher: NSObject, ObservableObject, WKNavigationDelegat
         }
 
         let targetURL = URL(string: "https://reelfren.net/search?lang=\(lang)")!
+        if let oldCont = self.readyContinuation {
+            self.readyContinuation = nil
+            oldCont.resume(throwing: CancellationError())
+        }
         webView.load(URLRequest(url: targetURL))
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            self.readyContinuation?.resume(throwing: CancellationError())
             self.readyContinuation = cont
             self.pollTimer?.invalidate()
             self.pollTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
